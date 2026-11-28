@@ -1,0 +1,82 @@
+name: Build libshaderc iOS
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-libshaderc:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Setup Xcode Version
+        uses: maxim-lobanov/setup-xcode@master
+        with:
+          xcode-version: '26.5'
+
+      - name: Install tools
+        run: brew install cmake ninja || true
+
+      - name: Fetch shaderc and deps
+        run: |
+          git clone --depth 1 --branch v2025.2 https://github.com/google/shaderc.git shaderc || git clone --depth 1 https://github.com/google/shaderc.git shaderc
+          cd shaderc && ./utils/git-sync-deps
+
+      - name: Write stubs
+        run: |
+          cat > stubs.c <<'STUBEOF'
+          typedef void* spv_fuzzer_options_t;
+          typedef void* spv_reducer_options_t;
+          static int dummy_fuzzer, dummy_reducer;
+          spv_fuzzer_options_t spvFuzzerOptionsCreate(void){ return (spv_fuzzer_options_t)&dummy_fuzzer; }
+          void spvFuzzerOptionsDestroy(spv_fuzzer_options_t o){ (void)o; }
+          void spvFuzzerOptionsEnableAllPasses(spv_fuzzer_options_t o){ (void)o; }
+          void spvFuzzerOptionsSetRandomSeed(spv_fuzzer_options_t o, unsigned int seed){ (void)o; (void)seed; }
+          void spvFuzzerOptionsSetReplayRange(spv_fuzzer_options_t o, unsigned int first, unsigned int last){ (void)o; (void)first; (void)last; }
+          spv_reducer_options_t spvReducerOptionsCreate(void){ return (spv_reducer_options_t)&dummy_reducer; }
+          void spvReducerOptionsDestroy(spv_reducer_options_t o){ (void)o; }
+          void spvReducerOptionsSetStepLimit(spv_reducer_options_t o, unsigned int limit){ (void)o; (void)limit; }
+          STUBEOF
+
+      - name: Configure shaderc for iOS
+        run: |
+          cmake -S shaderc -B build -GNinja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DSHADERC_SKIP_TESTS=ON \
+            -DSHADERC_SKIP_EXAMPLES=ON \
+            -DSHADERC_SKIP_EXECUTABLES=ON \
+            -DSPIRV_SKIP_TESTS=ON \
+            -DSPIRV_SKIP_EXECUTABLES=ON \
+            -DENABLE_OPT=ON
+
+      - name: Build static libs
+        run: cmake --build build -j3
+
+      - name: Link dylib and verify symbols
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang -c stubs.c -arch arm64 -isysroot "$SDK" -mios-version-min=15.0 -o stubs.o
+          LIBS=$(find build -name "*.a" | tr '\n' ' ')
+          echo "Archives: $LIBS"
+          clang++ -dynamiclib -arch arm64 -isysroot "$SDK" -mios-version-min=15.0 \
+            -install_name @rpath/libshaderc_shared.1.dylib \
+            -Wl,-all_load $LIBS stubs.o -o libshaderc.dylib
+          ls -la libshaderc.dylib
+          nm -gU libshaderc.dylib | awk '{print $NF}' | sort -u > exports.txt
+          for s in spvSoftwareVersionString spvSoftwareVersionDetailsString spvContextCreate spvValidateWithOptions spvOptimizerRun spvBinaryToText shaderc_compiler_initialize shaderc_compile_into_spv glslang_shader_create glslang_initialize_process spvFuzzerOptionsCreate; do
+            if grep -qx "_$s" exports.txt; then echo "OK   $s"; else echo "MISS $s"; fi
+          done | tee symbol-report.txt
+
+      - name: Upload dylib
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libshaderc-ios
+          path: |
+            libshaderc.dylib
+            symbol-report.txt
+          if-no-files-found: warn
