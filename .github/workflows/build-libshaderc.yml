@@ -60,8 +60,25 @@ jobs:
         run: |
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           clang -c stubs.c -arch arm64 -isysroot "$SDK" -mios-version-min=15.0 -o stubs.o
-          LIBS=$(find build -name "*.a" | tr '\n' ' ')
-          echo "Archives: $LIBS"
+          echo "== archives in tree =="
+          find build -name "*.a" | sort
+          for a in $(find build -name "*.a"); do
+            nm -gU "$a" 2>/dev/null | grep -q "_glslang_shader_create" && echo "GLSLANG_CIF: $a"
+            nm -gU "$a" 2>/dev/null | grep -q "_spvSoftwareVersionString" && echo "SPVVER: $a"
+          done
+          COMBINED=$(find build -name "libshaderc_combined.a" | head -1)
+          LIBS=""
+          if [ -n "$COMBINED" ]; then
+            LIBS="$COMBINED"
+            CIF=$(find build -name "*glslang_c_interface*.a" | head -1)
+            if [ -n "$CIF" ] && ! nm -gU "$COMBINED" | grep -q "_glslang_shader_create"; then LIBS="$LIBS $CIF"; fi
+          else
+            for n in libshaderc.a libshaderc_util.a libglslang.a libSPIRV.a libGenericCodeGen.a libMachineIndependent.a libOSDependent.a libglslang_c_interface.a libSPIRV-Tools.a libSPIRV-Tools-opt.a libSPIRV-Tools-link.a; do
+              f=$(find build -name "$n" | head -1); [ -n "$f" ] && LIBS="$LIBS $f"
+            done
+            for a in $(find build -path "*abseil*" -name "*.a"); do LIBS="$LIBS $a"; done
+          fi
+          echo "Linking: $LIBS"
           clang++ -dynamiclib -arch arm64 -isysroot "$SDK" -mios-version-min=15.0 \
             -install_name @rpath/libshaderc_shared.1.dylib \
             -Wl,-all_load $LIBS stubs.o -o libshaderc.dylib
